@@ -17,10 +17,10 @@
   <string>Todizzy</string>
 
   <key>CFBundleVersion</key>
-  <string>100</string>
+  <string>103</string>
 
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>1.0.3</string>
 
   <key>CFBundleExecutable</key>
   <string>todizzy</string>
