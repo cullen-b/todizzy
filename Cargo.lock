@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "todizzy"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "objc2",
  "objc2-app-kit",

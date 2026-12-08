@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14   # Apple Silicon runner
+    runs-on: macos-latest   # Apple Silicon runner; pinned versions get retired
 
     steps:
       - uses: actions/checkout@v4
