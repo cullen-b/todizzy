@@ -135,6 +135,11 @@ Reuses `VimPending` for the count/g-prefix state; reuses `Motion` type from `vim
 
 ---
 
+### `src/sync/mod.rs`
+GitHub sync: `connect`, `pull`, `push`, `normalize_url`, `last_error`. See "Git sync" below.
+
+---
+
 ### `src/settings/mod.rs` (95 lines)
 `Settings` — user-facing config, stored as pretty-printed JSON at `~/Library/Application Support/todizzy/settings.json`.
 
@@ -158,7 +163,7 @@ All fields `#[serde(default)]` — missing keys fall back to defaults without er
 
 **Undo**: `apply_markdown_formatting` disables `undoManager` during attribute changes so formatting never appears in the undo stack. Only actual text mutations go through undo.
 
-**Git sync**: `show_window` spawns a `git pull` thread; `hide_window` spawns a `git push` thread. Both are fire-and-forget (errors are silently ignored). The notes directory must already be a git repo with a remote configured.
+**Git sync** (`src/sync/mod.rs`, pure Rust + unit tests against a local bare repo): Settings → Connect runs `sync::connect` on a worker thread (git init, remote, auth via existing creds → `gh` → pasted token in keychain, then push to an empty remote or check out an existing one and re-add this Mac's notes as pages). `show_window` / `hide_window` run `sync::pull` / `sync::push` on threads; git never prompts, and the last error is shown in Settings.
 
 ---
 

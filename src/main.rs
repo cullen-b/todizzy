@@ -7,6 +7,7 @@ mod editor;
 mod gestures;
 mod settings;
 mod storage;
+mod sync;
 
 use std::path::PathBuf;
 

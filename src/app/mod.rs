@@ -908,6 +908,7 @@ struct AppDelegateIvars {
     saved_window_origin: RefCell<Option<NSPoint>>,
     pre_pull_content:    RefCell<Option<String>>,
     shown_at:            Cell<Option<Instant>>,
+    first_run:           Cell<bool>,
 }
 
 /// Focus losses this soon after showing come from macOS settling activation, not the user.
@@ -1049,6 +1050,30 @@ declare_class!(
             self.apply_settings_from_panel();
         }
 
+        /// "Connect" button in settings window.
+        #[method(connectSync:)]
+        fn connect_sync_sel(&self, _sender: &AnyObject) {
+            self.connect_sync();
+        }
+
+        /// "Get token…" button: GitHub's new-token page with the right scope ticked.
+        #[method(openTokenPage:)]
+        fn open_token_page_sel(&self, _sender: &AnyObject) {
+            let _ = std::process::Command::new("open").arg(crate::sync::TOKEN_PAGE).spawn();
+        }
+
+        /// Main-thread half of Connect, after the worker thread finishes.
+        #[method(connectFinished)]
+        fn connect_finished_sel(&self) {
+            self.finish_connect();
+        }
+
+        /// First launch: open the window once so people see where Todizzy lives.
+        #[method(showWelcome)]
+        fn show_welcome_sel(&self) {
+            self.show_window();
+        }
+
         /// ‹ button — go to previous note.
         #[method(prevNote:)]
         fn prev_note_action(&self, _sender: &AnyObject) {
@@ -1066,24 +1091,38 @@ declare_class!(
 // ── Git helpers (free functions — safe to call from background threads) ────────
 
 fn run_git_push(dir: String) {
-    let _ = std::process::Command::new("git")
-        .args(["-C", &dir, "add", "-A"]).output();
-    // "nothing to commit" returns non-zero — that's fine, push continues.
-    let _ = std::process::Command::new("git")
-        .args(["-C", &dir, "commit", "-m", "todizzy: sync"]).output();
-    let _ = std::process::Command::new("git")
-        .args(["-C", &dir, "push"]).output();
+    crate::sync::push(std::path::Path::new(&dir));
 }
 
 fn run_git_pull(dir: String) {
-    let _ = std::process::Command::new("git")
-        .args(["-C", &dir, "pull"]).output();
+    crate::sync::pull(std::path::Path::new(&dir));
 }
+
+const WELCOME_NOTE: &str = "# Welcome to Todizzy
+This notepad lives in your menu bar. Click 🗒 to open or close it.
+
+Just start typing. Notes save by
+themselves. Click anywhere else
+to put the notepad away.
+
+Swipe left with two fingers for
+a new page.
+
+Right-click 🗒 for **Settings**:
+Vim or Helix keys, and GitHub
+sync to share notes between Macs.
+
+Delete this text whenever you like.
+";
+
+/// Result of the last Settings → Connect, handed from the worker thread to the main thread.
+static CONNECT_RESULT: std::sync::Mutex<Option<Result<String, String>>> = std::sync::Mutex::new(None);
 
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl AppDelegate {
     pub fn new(mtm: MainThreadMarker, data_dir: PathBuf) -> Retained<Self> {
+        let first_run = !data_dir.join("settings.json").exists();
         let store = NoteStore::open(data_dir.join("notes")).expect("open note store");
         let settings = Settings::load(&data_dir.join("settings.json"));
 
@@ -1105,6 +1144,7 @@ impl AppDelegate {
             saved_window_origin: RefCell::new(None),
             pre_pull_content:    RefCell::new(None),
             shown_at:            Cell::new(None),
+            first_run:           Cell::new(first_run),
         };
         let this = mtm.alloc::<Self>().set_ivars(ivars);
         unsafe { msg_send_id![super(this), init] }
@@ -1117,7 +1157,31 @@ impl AppDelegate {
         self.setup_status_bar(mtm);
         self.setup_window(mtm);
         self.subscribe_notifications();
+        if self.ivars().first_run.get() {
+            self.start_first_run();
+        }
         self.load_current_note(true);
+    }
+
+    /// Seed a welcome note, save settings so this runs once, and pop the window open.
+    fn start_first_run(&self) {
+        {
+            let core = self.ivars().core.borrow();
+            let id = core.store.id_at(0);
+            if core.store.len() == 1 && core.store.load_note(id).trim().is_empty() {
+                let _ = core.store.save_note(id, WELCOME_NOTE);
+            }
+            let _ = core.settings.save(&core.data_dir.join("settings.json"));
+        }
+        unsafe {
+            let null: *const AnyObject = std::ptr::null();
+            let _: () = msg_send![
+                self,
+                performSelector: objc2::sel!(showWelcome)
+                withObject: null
+                afterDelay: 0.5f64
+            ];
+        }
     }
 
     // ── Status bar ────────────────────────────────────────────────────────────
@@ -1249,6 +1313,11 @@ impl AppDelegate {
             // Clear the title — we want a clean, chrome-free surface.
             panel.setTitle(ns_string!(""));
             panel.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+            // NSPanel hides whenever the app is inactive; after a reboot macOS can refuse to
+            // activate us for minutes, so the panel must show without activation.
+            let _: () = msg_send![&*panel, setHidesOnDeactivate: false];
+            // MoveToActiveSpace | FullScreenAuxiliary: open on the current Space, even over full-screen apps.
+            let _: () = msg_send![&*panel, setCollectionBehavior: (1usize << 1) | (1usize << 8)];
             let _: () = msg_send![&*panel, setDelegate: self as *const Self as *const AnyObject];
 
             // ── Hide traffic-light buttons ────────────────────────────────────
@@ -1492,6 +1561,7 @@ impl AppDelegate {
 
                 let null: *const AnyObject = std::ptr::null();
                 let _: () = msg_send![&**panel, makeKeyAndOrderFront: null];
+                let _: () = msg_send![&**panel, orderFrontRegardless];
             }
             if let Some(editor) = self.ivars().editor.borrow().as_ref() {
                 unsafe {
@@ -1675,16 +1745,19 @@ impl AppDelegate {
             activate_app();
             let null: *const AnyObject = std::ptr::null();
             let _: () = msg_send![&*panel, makeKeyAndOrderFront: null];
+            let _: () = msg_send![&*panel, orderFrontRegardless];
         }
 
         *self.ivars().settings_panel.borrow_mut() = Some(panel);
     }
 
     fn build_settings_panel(&self, mtm: MainThreadMarker, s: &Settings) -> Retained<NSPanel> {
-        let w = 320.0f64;
-        let h = 368.0f64;
+        let w = 360.0f64;
+        let h = 480.0f64;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
-        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        // Non-activating so the repo / token fields take typing even if macOS won't activate us.
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::NonactivatingPanel;
 
         let panel: Retained<NSPanel> = unsafe {
             msg_send_id![
@@ -1698,6 +1771,7 @@ impl AppDelegate {
         unsafe {
             panel.setReleasedWhenClosed(false);
             panel.setTitle(ns_string!("Todizzy Settings"));
+            let _: () = msg_send![&*panel, setHidesOnDeactivate: false];
         }
 
         let cv: *mut NSView = unsafe { msg_send![&*panel, contentView] };
@@ -1706,12 +1780,12 @@ impl AppDelegate {
         let mode_lbl = make_label(
             mtm,
             "Editor Mode:",
-            NSRect::new(NSPoint::new(20.0, 314.0), NSSize::new(100.0, 22.0)),
+            NSRect::new(NSPoint::new(20.0, 426.0), NSSize::new(100.0, 22.0)),
         );
         unsafe { let _: () = msg_send![cv, addSubview: &*mode_lbl]; }
 
         // ── Segmented control ─────────────────────────────────────────────────
-        let seg_rect = NSRect::new(NSPoint::new(128.0, 310.0), NSSize::new(172.0, 28.0));
+        let seg_rect = NSRect::new(NSPoint::new(128.0, 422.0), NSSize::new(172.0, 28.0));
         let seg: Retained<NSSegmentedControl> = unsafe {
             msg_send_id![mtm.alloc::<NSSegmentedControl>(), initWithFrame: seg_rect]
         };
@@ -1735,11 +1809,11 @@ impl AppDelegate {
         let startup_lbl = make_label(
             mtm,
             "On open:",
-            NSRect::new(NSPoint::new(20.0, 268.0), NSSize::new(100.0, 22.0)),
+            NSRect::new(NSPoint::new(20.0, 380.0), NSSize::new(100.0, 22.0)),
         );
         unsafe { let _: () = msg_send![cv, addSubview: &*startup_lbl]; }
 
-        let startup_seg_rect = NSRect::new(NSPoint::new(128.0, 264.0), NSSize::new(172.0, 28.0));
+        let startup_seg_rect = NSRect::new(NSPoint::new(128.0, 376.0), NSSize::new(172.0, 28.0));
         let startup_seg: Retained<NSSegmentedControl> = unsafe {
             msg_send_id![mtm.alloc::<NSSegmentedControl>(), initWithFrame: startup_seg_rect]
         };
@@ -1760,7 +1834,7 @@ impl AppDelegate {
         }
 
         // ── Close-on-focus-loss checkbox ──────────────────────────────────────
-        let chk_rect = NSRect::new(NSPoint::new(20.0, 232.0), NSSize::new(270.0, 22.0));
+        let chk_rect = NSRect::new(NSPoint::new(20.0, 344.0), NSSize::new(270.0, 22.0));
         let chk: Retained<NSButton> = unsafe {
             msg_send_id![mtm.alloc::<NSButton>(), initWithFrame: chk_rect]
         };
@@ -1778,11 +1852,11 @@ impl AppDelegate {
         let fs_lbl = make_label(
             mtm,
             "Font Size:",
-            NSRect::new(NSPoint::new(20.0, 194.0), NSSize::new(80.0, 22.0)),
+            NSRect::new(NSPoint::new(20.0, 306.0), NSSize::new(80.0, 22.0)),
         );
         unsafe { let _: () = msg_send![cv, addSubview: &*fs_lbl]; }
 
-        let fs_rect = NSRect::new(NSPoint::new(108.0, 194.0), NSSize::new(60.0, 22.0));
+        let fs_rect = NSRect::new(NSPoint::new(108.0, 306.0), NSSize::new(60.0, 22.0));
         let fs_field: Retained<NSTextField> = unsafe {
             msg_send_id![mtm.alloc::<NSTextField>(), initWithFrame: fs_rect]
         };
@@ -1810,10 +1884,70 @@ impl AppDelegate {
             }
         };
 
-        make_vis_chk("Show nav arrows",        154.0, 103, s.show_nav_arrows);
-        make_vis_chk("Show page dots",         124.0, 104, s.show_page_dots);
-        make_vis_chk("Show mode indicator",     94.0, 105, s.show_mode_indicator);
-        make_vis_chk("Git sync (pull/push)",    64.0, 106, s.git_sync);
+        make_vis_chk("Show nav arrows",        266.0, 103, s.show_nav_arrows);
+        make_vis_chk("Show page dots",         236.0, 104, s.show_page_dots);
+        make_vis_chk("Show mode indicator",    206.0, 105, s.show_mode_indicator);
+
+        // ── GitHub sync ───────────────────────────────────────────────────────
+        let notes_dir = self.notes_dir();
+        let connected_url = crate::sync::remote_url(&notes_dir);
+        make_vis_chk("Sync with GitHub when opening and closing", 172.0, 106,
+                     s.git_sync && connected_url.is_some());
+
+        let repo_lbl = make_label(mtm, "GitHub repo:",
+            NSRect::new(NSPoint::new(20.0, 138.0), NSSize::new(86.0, 22.0)));
+        let token_lbl = make_label(mtm, "Token:",
+            NSRect::new(NSPoint::new(20.0, 106.0), NSSize::new(86.0, 22.0)));
+        unsafe {
+            let _: () = msg_send![cv, addSubview: &*repo_lbl];
+            let _: () = msg_send![cv, addSubview: &*token_lbl];
+        }
+        let make_field = |class: &objc2::runtime::AnyClass, y: f64, tag: isize, value: &str, hint: &str| unsafe {
+            let r = NSRect::new(NSPoint::new(108.0, y), NSSize::new(w - 128.0, 22.0));
+            let f: Retained<AnyObject> = msg_send_id![msg_send_id![class, alloc], initWithFrame: r];
+            let v = NSString::from_str(value);
+            let _: () = msg_send![&*f, setStringValue: &*v];
+            let ph = NSString::from_str(hint);
+            let _: () = msg_send![&*f, setPlaceholderString: &*ph];
+            let _: () = msg_send![&*f, setTag: tag];
+            let _: () = msg_send![cv, addSubview: &*f];
+        };
+        let shown_url = connected_url.as_deref().map(crate::sync::display_url).unwrap_or_default();
+        make_field(objc2::class!(NSTextField), 138.0, 108, &shown_url, "you/notes or a GitHub URL");
+        make_field(objc2::class!(NSSecureTextField), 106.0, 110, "", "only if GitHub asks for one");
+
+        let make_button = |title: &str, x: f64, bw: f64, tag: isize, action: objc2::runtime::Sel| unsafe {
+            let r = NSRect::new(NSPoint::new(x, 68.0), NSSize::new(bw, 32.0));
+            let b: Retained<NSButton> = msg_send_id![mtm.alloc::<NSButton>(), initWithFrame: r];
+            let t = NSString::from_str(title);
+            let _: () = msg_send![&*b, setTitle: &*t];
+            let _: () = msg_send![&*b, setBezelStyle: 1usize];
+            let _: () = msg_send![&*b, setTag: tag];
+            let _: () = msg_send![&*b, setTarget: self as *const Self as *const AnyObject];
+            let _: () = msg_send![&*b, setAction: action];
+            let _: () = msg_send![cv, addSubview: &*b];
+        };
+        make_button("Connect", 102.0, 100.0, 111, objc2::sel!(connectSync:));
+        make_button("Get token…", 204.0, 110.0, 112, objc2::sel!(openTokenPage:));
+
+        let status_text = match (&connected_url, crate::sync::last_error()) {
+            (Some(_), Some(err)) if s.git_sync => format!("Last sync failed: {err}"),
+            (Some(url), _) => format!("Connected to {}.", crate::sync::display_url(url)),
+            (None, _) => "Make a private repo on GitHub, paste it above, then click Connect.".to_string(),
+        };
+        let status = make_label(mtm, &status_text,
+            NSRect::new(NSPoint::new(20.0, 14.0), NSSize::new(w - 130.0, 48.0)));
+        unsafe {
+            let _: () = msg_send![&*status, setTag: 109isize];
+            let small = NSFont::systemFontOfSize(11.0);
+            let _: () = msg_send![&*status, setFont: &*small];
+            let gray = NSColor::secondaryLabelColor();
+            let _: () = msg_send![&*status, setTextColor: &*gray];
+            let _: () = msg_send![&*status, setLineBreakMode: 0usize]; // NSLineBreakByWordWrapping
+            let cell: *mut AnyObject = msg_send![&*status, cell];
+            let _: () = msg_send![cell, setWraps: true];
+            let _: () = msg_send![cv, addSubview: &*status];
+        }
 
         // ── Done button ───────────────────────────────────────────────────────
         let done_rect = NSRect::new(NSPoint::new(w - 100.0, 20.0), NSSize::new(80.0, 32.0));
@@ -1831,6 +1965,93 @@ impl AppDelegate {
         }
 
         panel
+    }
+
+    fn settings_view(&self, tag: isize) -> *mut AnyObject {
+        match self.ivars().settings_panel.borrow().as_ref() {
+            Some(p) => unsafe {
+                let cv: *mut AnyObject = msg_send![&**p, contentView];
+                msg_send![cv, viewWithTag: tag]
+            },
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    fn set_sync_status(&self, text: &str) {
+        let label = self.settings_view(109);
+        if !label.is_null() {
+            let s = NSString::from_str(text);
+            unsafe { let _: () = msg_send![label, setStringValue: &*s]; }
+        }
+    }
+
+    fn field_text(&self, tag: isize) -> String {
+        let f = self.settings_view(tag);
+        if f.is_null() { return String::new(); }
+        let s: Retained<NSString> = unsafe { msg_send_id![f, stringValue] };
+        s.to_string()
+    }
+
+    /// Settings → Connect: validate the repo, then set up git off the main thread.
+    fn connect_sync(&self) {
+        let url = match crate::sync::normalize_url(&self.field_text(108)) {
+            Ok(u) => u,
+            Err(e) => { self.set_sync_status(&e); return; }
+        };
+        let token = self.field_text(110);
+        self.save_current_note();
+        self.set_sync_status("Connecting…");
+        let btn = self.settings_view(111);
+        if !btn.is_null() { unsafe { let _: () = msg_send![btn, setEnabled: false]; } }
+
+        let dir = self.notes_dir();
+        // Safety: AppDelegate is owned by NSApp and lives for the process lifetime.
+        let self_ptr = self as *const AppDelegate as usize;
+        std::thread::spawn(move || {
+            let token = Some(token.as_str()).filter(|t| !t.trim().is_empty());
+            let result = crate::sync::connect(&dir, &url, token);
+            *CONNECT_RESULT.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+            unsafe {
+                let null: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![
+                    self_ptr as *mut AnyObject,
+                    performSelectorOnMainThread: objc2::sel!(connectFinished)
+                    withObject: null
+                    waitUntilDone: false
+                ];
+            }
+        });
+    }
+
+    fn finish_connect(&self) {
+        let Some(result) = CONNECT_RESULT.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
+        let btn = self.settings_view(111);
+        if !btn.is_null() { unsafe { let _: () = msg_send![btn, setEnabled: true]; } }
+        match result {
+            Ok(msg) => {
+                self.set_sync_status(&msg);
+                let chk = self.settings_view(106);
+                if !chk.is_null() { unsafe { let _: () = msg_send![chk, setState: 1isize]; } }
+                let token = self.settings_view(110);
+                if !token.is_null() {
+                    unsafe { let _: () = msg_send![token, setStringValue: ns_string!("")]; }
+                }
+                let settings_path = {
+                    let mut core = self.ivars().core.borrow_mut();
+                    core.settings.git_sync = true;
+                    core.data_dir.join("settings.json")
+                };
+                let _ = self.ivars().core.borrow().settings.save(&settings_path);
+                // Notes on disk may have changed: reopen the store and show the current page.
+                if let Ok(store) = crate::storage::NoteStore::open(self.notes_dir()) {
+                    let mut core = self.ivars().core.borrow_mut();
+                    core.current_note = core.current_note.min(store.len() - 1);
+                    core.store = store;
+                }
+                self.load_current_note(false);
+            }
+            Err(e) => self.set_sync_status(&e),
+        }
     }
 
     fn apply_settings_from_panel(&self) {
@@ -1903,7 +2124,8 @@ impl AppDelegate {
             core.settings.show_nav_arrows     = show_arrows;
             core.settings.show_page_dots      = show_dots;
             core.settings.show_mode_indicator  = show_mode;
-            core.settings.git_sync            = git_sync;
+            core.settings.git_sync            = git_sync
+                && crate::sync::remote_url(&core.data_dir.join("notes")).is_some();
             core.data_dir.join("settings.json")
         };
         {
